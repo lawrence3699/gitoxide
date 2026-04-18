@@ -1,7 +1,9 @@
 use std::{cmp::Reverse, collections::VecDeque};
 
+use super::{Info, ParentIds, Parents};
 use gix_date::SecondsSinceUnixEpoch;
 use gix_hash::ObjectId;
+use gix_object::FindExt;
 use smallvec::SmallVec;
 
 #[derive(Default, Debug, Copy, Clone)]
@@ -81,21 +83,11 @@ type QueueKey<T> = Either<T, Reverse<T>>;
 type CommitDateQueue = gix_revwalk::PriorityQueue<QueueKey<SecondsSinceUnixEpoch>, (ObjectId, CommitState)>;
 type Candidates = VecDeque<crate::commit::Info>;
 
-#[derive(Clone, Default)]
-struct HiddenPrewalk {
-    queue: VecDeque<ObjectId>,
-    remaining_visible_tips: usize,
-    state: HiddenPrewalkState,
-}
-
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-enum HiddenPrewalkState {
-    #[default]
-    Disabled,
-    Pending,
-    Running,
-    Finished,
-    AllHidden,
+fn to_queue_key(i: i64, order: CommitTimeOrder) -> QueueKey<i64> {
+    match order {
+        CommitTimeOrder::NewestFirst => Ok(i),
+        CommitTimeOrder::OldestFirst => Err(Reverse(i)),
+    }
 }
 
 /// The state used and potentially shared by multiple graph traversals.
@@ -105,18 +97,30 @@ pub(super) struct State {
     queue: CommitDateQueue,
     buf: Vec<u8>,
     seen: gix_revwalk::graph::IdMap<CommitState>,
-    /// Starting tips that passed the predicate, used to stop hidden prewalk once each of them was painted hidden.
-    visible_tips: gix_hashtable::HashSet<ObjectId>,
     parents_buf: Vec<u8>,
     parent_ids: SmallVec<[(ObjectId, SecondsSinceUnixEpoch); 2]>,
-    /// The list (FIFO) of thus far interesting commits.
-    ///
-    /// As they may turn hidden later, we have to keep them until the conditions are met to return them.
-    /// If `None`, there is nothing to do with hidden commits.
-    // TODO(perf): review this as we don't really need candidates anymore, given our current way of doing things.
-    //             However, maybe they can see use when getting an incremental traversal done.
-    candidates: Option<Candidates>,
-    hidden: HiddenPrewalk,
+}
+
+#[derive(Default)]
+pub(super) struct Hide {
+    tips: Vec<ObjectId>,
+    state: Option<HiddenState>,
+}
+
+struct HiddenState {
+    visible: State,
+    candidates: Candidates,
+    queue: gix_revwalk::PriorityQueue<HiddenQueueKey, ObjectId>,
+    queued: gix_hashtable::HashSet<ObjectId>,
+    commits: gix_revwalk::graph::IdMap<gix_revwalk::graph::Commit<()>>,
+    buf: Vec<u8>,
+    parent_ids: SmallVec<[(ObjectId, SecondsSinceUnixEpoch); 2]>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct HiddenQueueKey {
+    generation: Option<gix_revwalk::graph::Generation>,
+    time: SecondsSinceUnixEpoch,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -136,21 +140,32 @@ impl CommitState {
     }
 }
 
+impl Ord for HiddenQueueKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.generation
+            .unwrap_or(gix_commitgraph::GENERATION_NUMBER_INFINITY)
+            .cmp(&other.generation.unwrap_or(gix_commitgraph::GENERATION_NUMBER_INFINITY))
+            .then(self.time.cmp(&other.time))
+    }
+}
+
+impl PartialOrd for HiddenQueueKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 ///
 mod init {
     use std::cmp::Reverse;
 
     use super::{
-        super::{simple::Sorting, Either, Info, ParentIds, Parents, Simple},
-        collect_parents, Candidates, CommitDateQueue, CommitState, CommitTimeOrder, Error, HiddenPrewalk,
-        HiddenPrewalkState, State,
+        super::{simple::Sorting, Info, Parents, Simple},
+        CommitDateQueue, CommitState, CommitTimeOrder, Error, Hide, State,
     };
     use gix_date::SecondsSinceUnixEpoch;
     use gix_hash::{oid, ObjectId};
-    use gix_hashtable::hash_map::Entry;
     use gix_object::{CommitRefIter, FindExt};
-    use smallvec::SmallVec;
-    use std::collections::VecDeque;
     use Err as Oldest;
     use Ok as Newest;
 
@@ -161,11 +176,8 @@ mod init {
                 queue: gix_revwalk::PriorityQueue::new(),
                 buf: vec![],
                 seen: Default::default(),
-                visible_tips: Default::default(),
                 parents_buf: vec![],
                 parent_ids: Default::default(),
-                candidates: None,
-                hidden: Default::default(),
             }
         }
     }
@@ -177,19 +189,13 @@ mod init {
                 queue,
                 buf,
                 seen,
-                visible_tips,
                 parents_buf: _,
                 parent_ids: _,
-                candidates,
-                hidden,
             } = self;
             next.clear();
             queue.clear();
             buf.clear();
             seen.clear();
-            visible_tips.clear();
-            *candidates = None;
-            *hidden = HiddenPrewalk::default();
         }
     }
 
@@ -247,25 +253,12 @@ mod init {
         ///
         /// Note that hidden objects are expected to exist.
         pub fn hide(mut self, tips: impl IntoIterator<Item = ObjectId>) -> Result<Self, Error> {
-            let hidden_tips: VecDeque<_> = tips.into_iter().collect();
-            if hidden_tips.is_empty() {
-                return Ok(self);
+            let hidden_tips: Vec<_> = tips.into_iter().collect();
+            if !hidden_tips.is_empty() {
+                let hide = self.hide.get_or_insert_with(Hide::default);
+                hide.tips.extend(hidden_tips);
+                hide.state = None;
             }
-            self.state.candidates = None;
-            self.state.hidden.queue = hidden_tips;
-            self.state.hidden.remaining_visible_tips = self
-                .state
-                .visible_tips
-                .iter()
-                .filter(|id| {
-                    self.state
-                        .seen
-                        .get(id.as_ref())
-                        .is_some_and(CommitState::is_interesting)
-                })
-                .count();
-            self.state.hidden.state = HiddenPrewalkState::Pending;
-
             Ok(self)
         }
 
@@ -361,7 +354,6 @@ mod init {
                     let seen = state.seen.insert(tip, commit_state);
                     // We know there can only be duplicate interesting ones.
                     if seen.is_none() && predicate(&tip) {
-                        state.visible_tips.insert(tip);
                         state.next.push_back((tip, commit_state));
                     }
                 }
@@ -371,6 +363,7 @@ mod init {
                 cache: None,
                 predicate,
                 state,
+                hide: None,
                 parents: Default::default(),
                 sorting: Default::default(),
             }
@@ -386,7 +379,10 @@ mod init {
 
         /// Return the current commits' raw data, which can be parsed using [`gix_object::CommitRef::from_bytes()`].
         pub fn commit_data(&self) -> &[u8] {
-            &self.state.buf
+            self.hide
+                .as_ref()
+                .and_then(|hide| hide.state.as_ref())
+                .map_or(&self.state.buf, |hidden| &hidden.visible.buf)
         }
     }
 
@@ -398,26 +394,25 @@ mod init {
         type Item = Result<Info, Error>;
 
         fn next(&mut self) -> Option<Self::Item> {
-            match self.complete_hidden_prewalk() {
-                Ok(true) => return None,
-                Err(err) => return Some(Err(err)),
-                Ok(false) => {}
-            }
-            if matches!(self.parents, Parents::First) {
-                self.next_by_topology()
+            if self.hide.is_some() {
+                self.next_with_hide()
+            } else if matches!(self.parents, Parents::First) {
+                super::next_by_topology(
+                    &self.objects,
+                    &mut self.cache,
+                    &mut self.predicate,
+                    &mut self.state,
+                    self.parents,
+                )
             } else {
-                match self.sorting {
-                    Sorting::BreadthFirst => self.next_by_topology(),
-                    Sorting::ByCommitTime(order) => self.next_by_commit_date(order, None),
-                    Sorting::ByCommitTimeCutoff { seconds, order } => self.next_by_commit_date(order, seconds.into()),
-                }
+                super::next_by_commit_date(
+                    &self.objects,
+                    &mut self.cache,
+                    &mut self.predicate,
+                    &mut self.state,
+                    self.sorting,
+                )
             }
-            .or_else(|| {
-                self.state
-                    .candidates
-                    .as_mut()
-                    .and_then(|candidates| candidates.pop_front().map(Ok))
-            })
         }
     }
 
@@ -437,422 +432,608 @@ mod init {
         Find: gix_object::Find,
         Predicate: FnMut(&oid) -> bool,
     {
-        /// Paint hidden tips and their ancestors before visible commits are yielded.
-        ///
-        /// Returns `Ok(true)` if the hidden prewalk established that every visible starting tip is hidden,
-        /// which means the traversal is exhausted and iteration should stop immediately.
-        fn complete_hidden_prewalk(&mut self) -> Result<bool, Error> {
-            match self.state.hidden.state {
-                HiddenPrewalkState::Disabled | HiddenPrewalkState::Finished => return Ok(false),
-                HiddenPrewalkState::AllHidden => return Ok(true),
-                HiddenPrewalkState::Pending | HiddenPrewalkState::Running => {}
-            }
+        fn next_with_hide(&mut self) -> Option<Result<Info, Error>> {
+            let Self {
+                objects,
+                cache,
+                predicate,
+                state,
+                hide,
+                parents,
+                sorting,
+            } = self;
 
-            if self.state.hidden.remaining_visible_tips == 0 {
-                mark_all_hidden(&mut self.state);
-                return Ok(true);
-            }
-
-            if self.state.hidden.state == HiddenPrewalkState::Pending {
-                let mut queue = std::mem::take(&mut self.state.hidden.queue);
-                while let Some(id) = queue.pop_front() {
-                    if mark_commit_hidden(&mut self.state, id) {
-                        self.state.hidden.queue.push_back(id);
-                    }
-                    if self.state.hidden.remaining_visible_tips == 0 {
-                        mark_all_hidden(&mut self.state);
-                        return Ok(true);
-                    }
-                }
-                self.state.hidden.state = HiddenPrewalkState::Running;
-            }
-
-            while let Some(id) = self.state.hidden.queue.pop_front() {
-                match super::super::find(self.cache.as_ref(), &self.objects, &id, &mut self.state.buf) {
-                    Ok(Either::CachedCommit(commit)) => {
-                        if !collect_parents(&mut self.state.parent_ids, self.cache.as_ref(), commit.iter_parents()) {
-                            self.cache = None;
-                            self.state.hidden.queue.push_front(id);
-                            continue;
-                        }
-                        let parent_ids: SmallVec<[(ObjectId, SecondsSinceUnixEpoch); 2]> =
-                            self.state.parent_ids.drain(..).collect();
-                        for (parent_id, _commit_time) in parent_ids {
-                            if mark_commit_hidden(&mut self.state, parent_id) {
-                                self.state.hidden.queue.push_back(parent_id);
-                            }
-                            if self.state.hidden.remaining_visible_tips == 0 {
-                                mark_all_hidden(&mut self.state);
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    Ok(Either::CommitRefIter(commit_iter)) => {
-                        let mut parent_ids = SmallVec::<[ObjectId; 2]>::new();
-                        for token in commit_iter {
-                            match token {
-                                Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
-                                Ok(gix_object::commit::ref_iter::Token::Parent { id: parent_id }) => {
-                                    parent_ids.push(parent_id);
-                                }
-                                Ok(_unused_token) => break,
-                                Err(err) => return Err(err.into()),
-                            }
-                        }
-                        for parent_id in parent_ids {
-                            if mark_commit_hidden(&mut self.state, parent_id) {
-                                self.state.hidden.queue.push_back(parent_id);
-                            }
-                            if self.state.hidden.remaining_visible_tips == 0 {
-                                mark_all_hidden(&mut self.state);
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    Err(err) => return Err(err.into()),
+            let hide = hide.as_mut().expect("checked above");
+            if hide.state.is_none() {
+                match super::init_hidden_state(objects, cache, std::mem::take(state), &hide.tips) {
+                    Ok(hidden) => hide.state = Some(hidden),
+                    Err(err) => return Some(Err(err)),
                 }
             }
+            let hidden = hide.state.as_mut().expect("initialized above");
 
-            self.state.hidden.state = HiddenPrewalkState::Finished;
-            Ok(false)
-        }
+            loop {
+                while hidden
+                    .candidates
+                    .front()
+                    .is_some_and(|info| hidden.visible.seen.get(&info.id).is_some_and(CommitState::is_hidden))
+                {
+                    hidden.candidates.pop_front();
+                }
 
-        fn next_by_commit_date(
-            &mut self,
-            order: CommitTimeOrder,
-            cutoff: Option<SecondsSinceUnixEpoch>,
-        ) -> Option<Result<Info, Error>> {
-            let state = &mut self.state;
-            let next = &mut state.queue;
+                if let Some(front) = hidden.candidates.front() {
+                    match super::candidate_is_ready(front.id, cache.as_ref(), hidden) {
+                        Ok(true) => return hidden.candidates.pop_front().map(Ok),
+                        Ok(false) => match super::advance_hidden(objects, cache, hidden) {
+                            Ok(true) => continue,
+                            Ok(false) => return hidden.candidates.pop_front().map(Ok),
+                            Err(err) => return Some(Err(err)),
+                        },
+                        Err(err) => return Some(Err(err)),
+                    }
+                }
 
-            'skip_hidden: loop {
-                let (commit_time, (oid, _queued_commit_state)) = match next.pop()? {
-                    (Newest(t) | Oldest(Reverse(t)), o) => (t, o),
-                };
-                let mut parents: ParentIds = Default::default();
-
-                // Always use the state that is actually stored, as we may change the type as we go.
-                let commit_state = *state.seen.get(&oid).expect("every commit we traverse has state added");
-                if can_deplete_candidates_early(
-                    next.iter_unordered().map(|t| t.1),
-                    commit_state,
-                    state.candidates.as_ref(),
+                match super::advance_visible_until_candidate(
+                    objects,
+                    cache,
+                    predicate,
+                    &mut hidden.visible,
+                    &mut hidden.candidates,
+                    *parents,
+                    *sorting,
                 ) {
-                    return None;
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(err) => return Some(Err(err)),
                 }
-                match super::super::find(self.cache.as_ref(), &self.objects, &oid, &mut state.buf) {
-                    Ok(Either::CachedCommit(commit)) => {
-                        if !collect_parents(&mut state.parent_ids, self.cache.as_ref(), commit.iter_parents()) {
-                            // drop corrupt caches and try again with ODB
-                            self.cache = None;
-                            return self.next_by_commit_date(order, cutoff);
-                        }
-                        for (id, parent_commit_time) in state.parent_ids.drain(..) {
+            }
+        }
+    }
+}
+
+fn next_by_commit_date<Find, Predicate>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    predicate: &mut Predicate,
+    state: &mut State,
+    sorting: Sorting,
+) -> Option<Result<Info, Error>>
+where
+    Find: gix_object::Find,
+    Predicate: FnMut(&gix_hash::oid) -> bool,
+{
+    let (order, cutoff) = match sorting {
+        Sorting::BreadthFirst => return next_by_topology(objects, cache, predicate, state, Parents::All),
+        Sorting::ByCommitTime(order) => (order, None),
+        Sorting::ByCommitTimeCutoff { order, seconds } => (order, Some(seconds)),
+    };
+    let next = &mut state.queue;
+
+    loop {
+        let (commit_time, (oid, _queued_commit_state)) = match next.pop()? {
+            (Ok(t) | Err(Reverse(t)), o) => (t, o),
+        };
+        let mut parents: ParentIds = Default::default();
+        let commit_state = *state.seen.get(&oid).expect("every commit we traverse has state added");
+        match super::find(cache.as_ref(), objects, &oid, &mut state.buf) {
+            Ok(super::Either::CachedCommit(commit)) => {
+                if !collect_parents(&mut state.parent_ids, cache.as_ref(), commit.iter_parents()) {
+                    *cache = None;
+                    return next_by_commit_date(objects, cache, predicate, state, sorting);
+                }
+                for (id, parent_commit_time) in state.parent_ids.drain(..) {
+                    parents.push(id);
+                    insert_visible_parent_into_queue(&mut state.seen, id, predicate, next, order, cutoff, || {
+                        parent_commit_time
+                    });
+                }
+            }
+            Ok(super::Either::CommitRefIter(commit_iter)) => {
+                for token in commit_iter {
+                    match token {
+                        Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
+                        Ok(gix_object::commit::ref_iter::Token::Parent { id }) => {
                             parents.push(id);
-                            insert_into_seen_and_queue(
+                            insert_visible_parent_into_queue(
                                 &mut state.seen,
                                 id,
-                                &mut state.candidates,
-                                commit_state,
-                                &mut self.predicate,
+                                predicate,
                                 next,
                                 order,
                                 cutoff,
-                                || parent_commit_time,
+                                || {
+                                    let parent = objects.find_commit_iter(id.as_ref(), &mut state.parents_buf).ok();
+                                    parent
+                                        .and_then(|parent| parent.committer().ok().map(|committer| committer.seconds()))
+                                        .unwrap_or_default()
+                                },
                             );
                         }
+                        Ok(_unused_token) => break,
+                        Err(err) => return Some(Err(err.into())),
                     }
-                    Ok(Either::CommitRefIter(commit_iter)) => {
-                        for token in commit_iter {
-                            match token {
-                                Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
-                                Ok(gix_object::commit::ref_iter::Token::Parent { id }) => {
-                                    parents.push(id);
-                                    insert_into_seen_and_queue(
-                                        &mut state.seen,
-                                        id,
-                                        &mut state.candidates,
-                                        commit_state,
-                                        &mut self.predicate,
-                                        next,
-                                        order,
-                                        cutoff,
-                                        || {
-                                            let parent =
-                                                self.objects.find_commit_iter(id.as_ref(), &mut state.parents_buf).ok();
-                                            parent
-                                                .and_then(|parent| {
-                                                    parent.committer().ok().map(|committer| committer.seconds())
-                                                })
-                                                .unwrap_or_default()
-                                        },
-                                    );
-                                }
-                                Ok(_unused_token) => break,
-                                Err(err) => return Some(Err(err.into())),
-                            }
-                        }
-                    }
-                    Err(err) => return Some(Err(err.into())),
-                }
-                match commit_state {
-                    CommitState::Interesting => {
-                        let info = Info {
-                            id: oid,
-                            parent_ids: parents,
-                            commit_time: Some(commit_time),
-                        };
-                        match state.candidates.as_mut() {
-                            None => return Some(Ok(info)),
-                            Some(candidates) => {
-                                // assure candidates aren't prematurely returned - hidden commits may catch up with
-                                // them later.
-                                candidates.push_back(info);
-                            }
-                        }
-                    }
-                    CommitState::Hidden => continue 'skip_hidden,
                 }
             }
+            Err(err) => return Some(Err(err.into())),
+        }
+        if commit_state.is_interesting() {
+            return Some(Ok(Info {
+                id: oid,
+                parent_ids: parents,
+                commit_time: Some(commit_time),
+            }));
         }
     }
+}
 
-    /// Returns `true` if we have only hidden cursors queued for traversal, assuming that we don't see interesting ones ever again.
-    ///
-    /// `unqueued_commit_state` is the state of the commit that is currently being processed.
-    fn can_deplete_candidates_early(
-        mut queued_states: impl Iterator<Item = CommitState>,
-        unqueued_commit_state: CommitState,
-        candidates: Option<&Candidates>,
-    ) -> bool {
-        if candidates.is_none() {
-            return false;
-        }
-        if unqueued_commit_state.is_interesting() {
-            return false;
-        }
-
-        let mut is_empty = true;
-        queued_states.all(|state| {
-            is_empty = false;
-            state.is_hidden()
-        }) && !is_empty
-    }
-
-    /// Utilities
-    impl<Find, Predicate> Simple<Find, Predicate>
-    where
-        Find: gix_object::Find,
-        Predicate: FnMut(&oid) -> bool,
-    {
-        fn next_by_topology(&mut self) -> Option<Result<Info, Error>> {
-            let state = &mut self.state;
-            let next = &mut state.next;
-            'skip_hidden: loop {
-                let (oid, _queued_commit_state) = next.pop_front()?;
-                let mut parents: ParentIds = Default::default();
-
-                // Always use the state that is actually stored, as we may change the type as we go.
-                let commit_state = *state.seen.get(&oid).expect("every commit we traverse has state added");
-                if can_deplete_candidates_early(next.iter().map(|t| t.1), commit_state, state.candidates.as_ref()) {
-                    return None;
+fn next_by_topology<Find, Predicate>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    predicate: &mut Predicate,
+    state: &mut State,
+    parents_mode: Parents,
+) -> Option<Result<Info, Error>>
+where
+    Find: gix_object::Find,
+    Predicate: FnMut(&gix_hash::oid) -> bool,
+{
+    let next = &mut state.next;
+    loop {
+        let (oid, _queued_commit_state) = next.pop_front()?;
+        let mut parents: ParentIds = Default::default();
+        let commit_state = *state.seen.get(&oid).expect("every commit we traverse has state added");
+        match super::find(cache.as_ref(), objects, &oid, &mut state.buf) {
+            Ok(super::Either::CachedCommit(commit)) => {
+                if !collect_parents(&mut state.parent_ids, cache.as_ref(), commit.iter_parents()) {
+                    *cache = None;
+                    return next_by_topology(objects, cache, predicate, state, parents_mode);
                 }
-                match super::super::find(self.cache.as_ref(), &self.objects, &oid, &mut state.buf) {
-                    Ok(Either::CachedCommit(commit)) => {
-                        if !collect_parents(&mut state.parent_ids, self.cache.as_ref(), commit.iter_parents()) {
-                            // drop corrupt caches and try again with ODB
-                            self.cache = None;
-                            return self.next_by_topology();
-                        }
 
-                        for (pid, _commit_time) in state.parent_ids.drain(..) {
+                for (pid, _commit_time) in state.parent_ids.drain(..) {
+                    parents.push(pid);
+                    insert_visible_parent_into_next(&mut state.seen, pid, predicate, next);
+                    if commit_state.is_interesting() && matches!(parents_mode, Parents::First) {
+                        break;
+                    }
+                }
+            }
+            Ok(super::Either::CommitRefIter(commit_iter)) => {
+                for token in commit_iter {
+                    match token {
+                        Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
+                        Ok(gix_object::commit::ref_iter::Token::Parent { id: pid }) => {
                             parents.push(pid);
-                            insert_into_seen_and_next(
-                                &mut state.seen,
-                                pid,
-                                &mut state.candidates,
-                                commit_state,
-                                &mut self.predicate,
-                                next,
-                            );
-                            if commit_state.is_interesting() && matches!(self.parents, Parents::First) {
+                            insert_visible_parent_into_next(&mut state.seen, pid, predicate, next);
+                            if commit_state.is_interesting() && matches!(parents_mode, Parents::First) {
                                 break;
                             }
                         }
+                        Ok(_a_token_past_the_parents) => break,
+                        Err(err) => return Some(Err(err.into())),
                     }
-                    Ok(Either::CommitRefIter(commit_iter)) => {
-                        for token in commit_iter {
-                            match token {
-                                Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
-                                Ok(gix_object::commit::ref_iter::Token::Parent { id: pid }) => {
-                                    parents.push(pid);
-                                    insert_into_seen_and_next(
-                                        &mut state.seen,
-                                        pid,
-                                        &mut state.candidates,
-                                        commit_state,
-                                        &mut self.predicate,
-                                        next,
-                                    );
-                                    if commit_state.is_interesting() && matches!(self.parents, Parents::First) {
-                                        break;
-                                    }
-                                }
-                                Ok(_a_token_past_the_parents) => break,
-                                Err(err) => return Some(Err(err.into())),
-                            }
+                }
+            }
+            Err(err) => return Some(Err(err.into())),
+        }
+        if commit_state.is_interesting() {
+            return Some(Ok(Info {
+                id: oid,
+                parent_ids: parents,
+                commit_time: None,
+            }));
+        }
+    }
+}
+
+fn advance_visible_until_candidate<Find, Predicate>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    predicate: &mut Predicate,
+    state: &mut State,
+    candidates: &mut Candidates,
+    parents_mode: Parents,
+    sorting: Sorting,
+) -> Result<bool, Error>
+where
+    Find: gix_object::Find,
+    Predicate: FnMut(&gix_hash::oid) -> bool,
+{
+    while candidates.is_empty() {
+        let next = if matches!(parents_mode, Parents::First) || matches!(sorting, Sorting::BreadthFirst) {
+            advance_visible_topology(objects, cache, predicate, state, candidates, parents_mode)?
+        } else {
+            advance_visible_commit_date(objects, cache, predicate, state, candidates, sorting)?
+        };
+        if !next {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn advance_visible_commit_date<Find, Predicate>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    predicate: &mut Predicate,
+    state: &mut State,
+    candidates: &mut Candidates,
+    sorting: Sorting,
+) -> Result<bool, Error>
+where
+    Find: gix_object::Find,
+    Predicate: FnMut(&gix_hash::oid) -> bool,
+{
+    let (order, cutoff) = match sorting {
+        Sorting::ByCommitTime(order) => (order, None),
+        Sorting::ByCommitTimeCutoff { order, seconds } => (order, Some(seconds)),
+        Sorting::BreadthFirst => unreachable!("handled by caller"),
+    };
+
+    let Some((commit_time, (oid, _queued_commit_state))) = state.queue.pop().map(|(key, value)| match key {
+        Ok(t) | Err(Reverse(t)) => (t, value),
+    }) else {
+        return Ok(false);
+    };
+    let mut parents: ParentIds = Default::default();
+    let commit_state = *state.seen.get(&oid).expect("every commit we traverse has state added");
+    match super::find(cache.as_ref(), objects, &oid, &mut state.buf)? {
+        super::Either::CachedCommit(commit) => {
+            if !collect_parents(&mut state.parent_ids, cache.as_ref(), commit.iter_parents()) {
+                *cache = None;
+                return advance_visible_commit_date(objects, cache, predicate, state, candidates, sorting);
+            }
+            for (id, parent_commit_time) in state.parent_ids.drain(..) {
+                parents.push(id);
+                insert_visible_parent_into_queue(
+                    &mut state.seen,
+                    id,
+                    predicate,
+                    &mut state.queue,
+                    order,
+                    cutoff,
+                    || parent_commit_time,
+                );
+            }
+        }
+        super::Either::CommitRefIter(commit_iter) => {
+            for token in commit_iter {
+                match token {
+                    Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
+                    Ok(gix_object::commit::ref_iter::Token::Parent { id }) => {
+                        parents.push(id);
+                        insert_visible_parent_into_queue(
+                            &mut state.seen,
+                            id,
+                            predicate,
+                            &mut state.queue,
+                            order,
+                            cutoff,
+                            || {
+                                let parent = objects.find_commit_iter(id.as_ref(), &mut state.parents_buf).ok();
+                                parent
+                                    .and_then(|parent| parent.committer().ok().map(|committer| committer.seconds()))
+                                    .unwrap_or_default()
+                            },
+                        );
+                    }
+                    Ok(_unused_token) => break,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+    }
+    if commit_state.is_interesting() {
+        candidates.push_back(Info {
+            id: oid,
+            parent_ids: parents,
+            commit_time: Some(commit_time),
+        });
+    }
+    Ok(true)
+}
+
+fn advance_visible_topology<Find, Predicate>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    predicate: &mut Predicate,
+    state: &mut State,
+    candidates: &mut Candidates,
+    parents_mode: Parents,
+) -> Result<bool, Error>
+where
+    Find: gix_object::Find,
+    Predicate: FnMut(&gix_hash::oid) -> bool,
+{
+    let Some((oid, _queued_commit_state)) = state.next.pop_front() else {
+        return Ok(false);
+    };
+    let mut parents: ParentIds = Default::default();
+    let commit_state = *state.seen.get(&oid).expect("every commit we traverse has state added");
+    match super::find(cache.as_ref(), objects, &oid, &mut state.buf)? {
+        super::Either::CachedCommit(commit) => {
+            if !collect_parents(&mut state.parent_ids, cache.as_ref(), commit.iter_parents()) {
+                *cache = None;
+                return advance_visible_topology(objects, cache, predicate, state, candidates, parents_mode);
+            }
+            for (pid, _commit_time) in state.parent_ids.drain(..) {
+                parents.push(pid);
+                insert_visible_parent_into_next(&mut state.seen, pid, predicate, &mut state.next);
+                if commit_state.is_interesting() && matches!(parents_mode, Parents::First) {
+                    break;
+                }
+            }
+        }
+        super::Either::CommitRefIter(commit_iter) => {
+            for token in commit_iter {
+                match token {
+                    Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
+                    Ok(gix_object::commit::ref_iter::Token::Parent { id: pid }) => {
+                        parents.push(pid);
+                        insert_visible_parent_into_next(&mut state.seen, pid, predicate, &mut state.next);
+                        if commit_state.is_interesting() && matches!(parents_mode, Parents::First) {
+                            break;
                         }
                     }
-                    Err(err) => return Some(Err(err.into())),
+                    Ok(_a_token_past_the_parents) => break,
+                    Err(err) => return Err(err.into()),
                 }
-                match commit_state {
-                    CommitState::Interesting => {
-                        let info = Info {
-                            id: oid,
-                            parent_ids: parents,
-                            commit_time: None,
-                        };
-                        match state.candidates.as_mut() {
-                            None => return Some(Ok(info)),
-                            Some(candidates) => {
-                                // assure candidates aren't prematurely returned - hidden commits may catch up with
-                                // them later.
-                                candidates.push_back(info);
-                            }
+            }
+        }
+    }
+    if commit_state.is_interesting() {
+        candidates.push_back(Info {
+            id: oid,
+            parent_ids: parents,
+            commit_time: None,
+        });
+    }
+    Ok(true)
+}
+
+fn insert_visible_parent_into_next(
+    seen: &mut gix_revwalk::graph::IdMap<CommitState>,
+    parent_id: ObjectId,
+    predicate: &mut impl FnMut(&gix_hash::oid) -> bool,
+    next: &mut VecDeque<(ObjectId, CommitState)>,
+) {
+    let enqueue = match seen.entry(parent_id) {
+        gix_hashtable::hash_map::Entry::Occupied(_) => false,
+        gix_hashtable::hash_map::Entry::Vacant(entry) => {
+            entry.insert(CommitState::Interesting);
+            predicate(&parent_id)
+        }
+    };
+    if enqueue {
+        next.push_back((parent_id, CommitState::Interesting));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_visible_parent_into_queue(
+    seen: &mut gix_revwalk::graph::IdMap<CommitState>,
+    parent_id: ObjectId,
+    predicate: &mut impl FnMut(&gix_hash::oid) -> bool,
+    queue: &mut CommitDateQueue,
+    order: CommitTimeOrder,
+    cutoff: Option<SecondsSinceUnixEpoch>,
+    get_parent_commit_time: impl FnOnce() -> SecondsSinceUnixEpoch,
+) {
+    let enqueue = match seen.entry(parent_id) {
+        gix_hashtable::hash_map::Entry::Occupied(_) => false,
+        gix_hashtable::hash_map::Entry::Vacant(entry) => {
+            entry.insert(CommitState::Interesting);
+            predicate(&parent_id)
+        }
+    };
+
+    if enqueue {
+        let parent_commit_time = get_parent_commit_time();
+        let key = to_queue_key(parent_commit_time, order);
+        match cutoff {
+            Some(cutoff_older_than) if parent_commit_time < cutoff_older_than => {}
+            Some(_) | None => queue.insert(key, (parent_id, CommitState::Interesting)),
+        }
+    }
+}
+
+fn init_hidden_state<Find>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    visible: State,
+    tips: &[ObjectId],
+) -> Result<HiddenState, Error>
+where
+    Find: gix_object::Find,
+{
+    let mut hidden = HiddenState {
+        visible,
+        candidates: Candidates::default(),
+        queue: gix_revwalk::PriorityQueue::new(),
+        queued: gix_hashtable::HashSet::default(),
+        commits: Default::default(),
+        buf: Vec::new(),
+        parent_ids: Default::default(),
+    };
+    for tip in tips {
+        mark_visible_commit_hidden(&mut hidden.visible.seen, &mut hidden.candidates, *tip);
+        enqueue_hidden(objects, cache, &mut hidden, *tip)?;
+    }
+    Ok(hidden)
+}
+
+fn candidate_is_ready(
+    candidate: ObjectId,
+    cache: Option<&gix_commitgraph::Graph>,
+    hidden: &HiddenState,
+) -> Result<bool, Error> {
+    if hidden.visible.seen.get(&candidate).is_some_and(CommitState::is_hidden) {
+        return Ok(true);
+    }
+    let Some((hidden_key, _)) = hidden.queue.peek() else {
+        return Ok(true);
+    };
+    let Some(candidate_generation) = candidate_generation(cache, candidate) else {
+        return Ok(false);
+    };
+    Ok(hidden_key
+        .generation
+        .is_some_and(|hidden_generation| hidden_generation < candidate_generation))
+}
+
+fn candidate_generation(
+    cache: Option<&gix_commitgraph::Graph>,
+    id: ObjectId,
+) -> Option<gix_revwalk::graph::Generation> {
+    cache.and_then(|cache| cache.commit_by_id(id.as_ref()).map(|commit| commit.generation()))
+}
+
+fn advance_hidden<Find>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    hidden: &mut HiddenState,
+) -> Result<bool, Error>
+where
+    Find: gix_object::Find,
+{
+    let Some((_key, id)) = hidden.queue.pop() else {
+        return Ok(false);
+    };
+    let parents = hidden
+        .commits
+        .get(&id)
+        .expect("queued commits are loaded")
+        .parents
+        .clone();
+    for parent_id in parents {
+        if mark_visible_commit_hidden(&mut hidden.visible.seen, &mut hidden.candidates, parent_id) {
+            enqueue_hidden(objects, cache, hidden, parent_id)?;
+        }
+    }
+    Ok(true)
+}
+
+fn enqueue_hidden<Find>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    hidden: &mut HiddenState,
+    id: ObjectId,
+) -> Result<(), Error>
+where
+    Find: gix_object::Find,
+{
+    if !hidden.queued.insert(id) {
+        return Ok(());
+    }
+    load_hidden_commit(
+        objects,
+        cache,
+        &mut hidden.commits,
+        id,
+        &mut hidden.buf,
+        &mut hidden.parent_ids,
+    )?;
+    let commit = hidden.commits.get(&id).expect("loaded above");
+    hidden.queue.insert(
+        HiddenQueueKey {
+            generation: commit.generation,
+            time: commit.commit_time,
+        },
+        id,
+    );
+    Ok(())
+}
+
+fn load_hidden_commit<Find>(
+    objects: &Find,
+    cache: &mut Option<gix_commitgraph::Graph>,
+    commits: &mut gix_revwalk::graph::IdMap<gix_revwalk::graph::Commit<()>>,
+    id: ObjectId,
+    buf: &mut Vec<u8>,
+    parent_ids: &mut SmallVec<[(ObjectId, SecondsSinceUnixEpoch); 2]>,
+) -> Result<(), Error>
+where
+    Find: gix_object::Find,
+{
+    if commits.contains_key(&id) {
+        return Ok(());
+    }
+    loop {
+        match super::find(cache.as_ref(), objects, &id, buf)? {
+            super::Either::CachedCommit(commit) => {
+                if !collect_parents(parent_ids, cache.as_ref(), commit.iter_parents()) {
+                    *cache = None;
+                    continue;
+                }
+                commits.insert(
+                    id,
+                    gix_revwalk::graph::Commit {
+                        parents: parent_ids.drain(..).map(|(parent_id, _)| parent_id).collect(),
+                        commit_time: commit.committer_timestamp() as SecondsSinceUnixEpoch,
+                        generation: Some(commit.generation()),
+                        data: (),
+                    },
+                );
+                return Ok(());
+            }
+            super::Either::CommitRefIter(commit_iter) => {
+                use gix_object::commit::ref_iter::Token;
+                let mut parents = SmallVec::default();
+                let mut commit_time = None;
+                for token in commit_iter {
+                    match token? {
+                        Token::Tree { .. } => {}
+                        Token::Parent { id } => parents.push(id),
+                        Token::Author { .. } => {}
+                        Token::Committer { signature } => {
+                            commit_time = Some(signature.seconds());
+                            break;
                         }
+                        _ => break,
                     }
-                    CommitState::Hidden => continue 'skip_hidden,
                 }
+                commits.insert(
+                    id,
+                    gix_revwalk::graph::Commit {
+                        parents,
+                        commit_time: commit_time.unwrap_or_default(),
+                        generation: None,
+                        data: (),
+                    },
+                );
+                return Ok(());
             }
         }
     }
+}
 
-    #[inline]
-    fn remove_candidate(candidates: Option<&mut Candidates>, remove: ObjectId) -> Option<()> {
-        let candidates = candidates?;
-        let pos = candidates
-            .iter_mut()
-            .enumerate()
-            .find_map(|(idx, info)| (info.id == remove).then_some(idx))?;
-        candidates.remove(pos);
-        None
-    }
+#[inline]
+fn remove_candidate(candidates: &mut Candidates, remove: ObjectId) -> Option<()> {
+    let pos = candidates
+        .iter_mut()
+        .enumerate()
+        .find_map(|(idx, info)| (info.id == remove).then_some(idx))?;
+    candidates.remove(pos);
+    None
+}
 
-    fn insert_into_seen_and_next(
-        seen: &mut gix_revwalk::graph::IdMap<CommitState>,
-        parent_id: ObjectId,
-        candidates: &mut Option<Candidates>,
-        commit_state: CommitState,
-        predicate: &mut impl FnMut(&oid) -> bool,
-        next: &mut VecDeque<(ObjectId, CommitState)>,
-    ) {
-        let enqueue = match seen.entry(parent_id) {
-            Entry::Occupied(mut e) => {
-                let enqueue = handle_seen(commit_state, *e.get(), parent_id, candidates);
-                if commit_state.is_hidden() {
-                    e.insert(commit_state);
-                }
-                enqueue
-            }
-            Entry::Vacant(e) => {
-                e.insert(commit_state);
-                match commit_state {
-                    CommitState::Interesting => predicate(&parent_id),
-                    CommitState::Hidden => true,
-                }
-            }
-        };
-        if enqueue {
-            next.push_back((parent_id, commit_state));
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_into_seen_and_queue(
-        seen: &mut gix_revwalk::graph::IdMap<CommitState>,
-        parent_id: ObjectId,
-        candidates: &mut Option<Candidates>,
-        commit_state: CommitState,
-        predicate: &mut impl FnMut(&oid) -> bool,
-        queue: &mut CommitDateQueue,
-        order: CommitTimeOrder,
-        cutoff: Option<SecondsSinceUnixEpoch>,
-        get_parent_commit_time: impl FnOnce() -> gix_date::SecondsSinceUnixEpoch,
-    ) {
-        let enqueue = match seen.entry(parent_id) {
-            Entry::Occupied(mut e) => {
-                let enqueue = handle_seen(commit_state, *e.get(), parent_id, candidates);
-                if commit_state.is_hidden() {
-                    e.insert(commit_state);
-                }
-                enqueue
-            }
-            Entry::Vacant(e) => {
-                e.insert(commit_state);
-                match commit_state {
-                    CommitState::Interesting => (predicate)(&parent_id),
-                    CommitState::Hidden => true,
-                }
-            }
-        };
-
-        if enqueue {
-            let parent_commit_time = get_parent_commit_time();
-            let key = to_queue_key(parent_commit_time, order);
-            match cutoff {
-                Some(cutoff_older_than) if parent_commit_time < cutoff_older_than => {}
-                Some(_) | None => queue.insert(key, (parent_id, commit_state)),
-            }
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    fn handle_seen(
-        next_state: CommitState,
-        current_state: CommitState,
-        id: ObjectId,
-        candidates: &mut Option<Candidates>,
-    ) -> bool {
-        match (current_state, next_state) {
-            (CommitState::Hidden, CommitState::Hidden) => false,
-            (CommitState::Interesting, CommitState::Interesting) => false,
-            (CommitState::Hidden, CommitState::Interesting) => {
-                // keep traversing to paint more hidden. After all, the commit_state overrides the current parent state
-                true
-            }
-            (CommitState::Interesting, CommitState::Hidden) => {
-                remove_candidate(candidates.as_mut(), id);
-                true
-            }
-        }
-    }
-
-    fn mark_commit_hidden(state: &mut State, id: ObjectId) -> bool {
-        match state.seen.entry(id) {
-            Entry::Occupied(mut entry) => match *entry.get() {
-                CommitState::Hidden => false,
-                CommitState::Interesting => {
-                    entry.insert(CommitState::Hidden);
-                    if state.visible_tips.contains(&id) {
-                        state.hidden.remaining_visible_tips = state.hidden.remaining_visible_tips.saturating_sub(1);
-                    }
-                    true
-                }
-            },
-            Entry::Vacant(entry) => {
+fn mark_visible_commit_hidden(
+    seen: &mut gix_revwalk::graph::IdMap<CommitState>,
+    candidates: &mut Candidates,
+    id: ObjectId,
+) -> bool {
+    match seen.entry(id) {
+        gix_hashtable::hash_map::Entry::Occupied(mut entry) => match *entry.get() {
+            CommitState::Hidden => false,
+            CommitState::Interesting => {
                 entry.insert(CommitState::Hidden);
+                remove_candidate(candidates, id);
                 true
             }
+        },
+        gix_hashtable::hash_map::Entry::Vacant(entry) => {
+            entry.insert(CommitState::Hidden);
+            true
         }
-    }
-
-    fn mark_all_hidden(state: &mut State) {
-        state.next.clear();
-        state.queue.clear();
-        state.candidates = None;
-        state.hidden.queue.clear();
-        state.hidden.state = HiddenPrewalkState::AllHidden;
     }
 }
 

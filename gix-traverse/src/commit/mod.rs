@@ -12,6 +12,7 @@ pub struct Simple<Find, Predicate> {
     cache: Option<gix_commitgraph::Graph>,
     predicate: Predicate,
     state: simple::State,
+    hide: Option<simple::Hide>,
     parents: Parents,
     sorting: simple::Sorting,
 }
