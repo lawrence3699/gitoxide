@@ -81,6 +81,23 @@ type QueueKey<T> = Either<T, Reverse<T>>;
 type CommitDateQueue = gix_revwalk::PriorityQueue<QueueKey<SecondsSinceUnixEpoch>, (ObjectId, CommitState)>;
 type Candidates = VecDeque<crate::commit::Info>;
 
+#[derive(Clone, Default)]
+struct HiddenPrewalk {
+    queue: VecDeque<ObjectId>,
+    remaining_visible_tips: usize,
+    state: HiddenPrewalkState,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum HiddenPrewalkState {
+    #[default]
+    Disabled,
+    Pending,
+    Running,
+    Finished,
+    AllHidden,
+}
+
 /// The state used and potentially shared by multiple graph traversals.
 #[derive(Clone)]
 pub(super) struct State {
@@ -88,6 +105,8 @@ pub(super) struct State {
     queue: CommitDateQueue,
     buf: Vec<u8>,
     seen: gix_revwalk::graph::IdMap<CommitState>,
+    /// Starting tips that passed the predicate, used to stop hidden prewalk once each of them was painted hidden.
+    visible_tips: gix_hashtable::HashSet<ObjectId>,
     parents_buf: Vec<u8>,
     parent_ids: SmallVec<[(ObjectId, SecondsSinceUnixEpoch); 2]>,
     /// The list (FIFO) of thus far interesting commits.
@@ -97,6 +116,7 @@ pub(super) struct State {
     // TODO(perf): review this as we don't really need candidates anymore, given our current way of doing things.
     //             However, maybe they can see use when getting an incremental traversal done.
     candidates: Option<Candidates>,
+    hidden: HiddenPrewalk,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -122,12 +142,14 @@ mod init {
 
     use super::{
         super::{simple::Sorting, Either, Info, ParentIds, Parents, Simple},
-        collect_parents, Candidates, CommitDateQueue, CommitState, CommitTimeOrder, Error, State,
+        collect_parents, Candidates, CommitDateQueue, CommitState, CommitTimeOrder, Error, HiddenPrewalk,
+        HiddenPrewalkState, State,
     };
     use gix_date::SecondsSinceUnixEpoch;
     use gix_hash::{oid, ObjectId};
     use gix_hashtable::hash_map::Entry;
     use gix_object::{CommitRefIter, FindExt};
+    use smallvec::SmallVec;
     use std::collections::VecDeque;
     use Err as Oldest;
     use Ok as Newest;
@@ -139,9 +161,11 @@ mod init {
                 queue: gix_revwalk::PriorityQueue::new(),
                 buf: vec![],
                 seen: Default::default(),
+                visible_tips: Default::default(),
                 parents_buf: vec![],
                 parent_ids: Default::default(),
                 candidates: None,
+                hidden: Default::default(),
             }
         }
     }
@@ -153,15 +177,19 @@ mod init {
                 queue,
                 buf,
                 seen,
+                visible_tips,
                 parents_buf: _,
                 parent_ids: _,
                 candidates,
+                hidden,
             } = self;
             next.clear();
             queue.clear();
             buf.clear();
             seen.clear();
+            visible_tips.clear();
             *candidates = None;
+            *hidden = HiddenPrewalk::default();
         }
     }
 
@@ -214,82 +242,29 @@ mod init {
         /// Hide the given `tips`, along with all commits reachable by them so that they will not be returned
         /// by the traversal.
         ///
-        /// This function fully traverses all hidden tips and their ancestors, marking them as hidden
-        /// before iteration begins. This approach ensures correct behavior regardless
-        /// of graph topology or traversal order, matching git's `rev-list --not` behavior,
-        /// at great cost to performance, unfortunately.
+        /// Hidden tips are traversed lazily on first iteration. Traversal still paints hidden history
+        /// before visible commits are emitted, but it can stop early once all visible starting tips are hidden.
         ///
         /// Note that hidden objects are expected to exist.
-        // TODO(perf): make this hiding iterative to avoid traversing the entire graph, always.
         pub fn hide(mut self, tips: impl IntoIterator<Item = ObjectId>) -> Result<Self, Error> {
-            // Collect hidden tips first
-            let hidden_tips: Vec<ObjectId> = tips.into_iter().collect();
+            let hidden_tips: VecDeque<_> = tips.into_iter().collect();
             if hidden_tips.is_empty() {
                 return Ok(self);
             }
-
-            // Fully traverse all hidden tips and mark all reachable commits as Hidden.
-            // This is "graph painting" - we paint all hidden commits upfront rather than
-            // interleaving hidden and interesting traversals, which ensures correct behavior
-            // regardless of graph topology or traversal order.
-            let mut queue: VecDeque<ObjectId> = VecDeque::new();
-
-            for id_to_ignore in hidden_tips {
-                if self.state.seen.insert(id_to_ignore, CommitState::Hidden).is_none() {
-                    queue.push_back(id_to_ignore);
-                }
-            }
-
-            // Process all hidden commits and their ancestors
-            while let Some(id) = queue.pop_front() {
-                match super::super::find(self.cache.as_ref(), &self.objects, &id, &mut self.state.buf) {
-                    Ok(Either::CachedCommit(commit)) => {
-                        if !collect_parents(&mut self.state.parent_ids, self.cache.as_ref(), commit.iter_parents()) {
-                            // drop corrupt caches and retry
-                            self.cache = None;
-                            // Re-add to queue to retry without cache
-                            if self.state.seen.get(&id).is_some_and(CommitState::is_hidden) {
-                                queue.push_back(id);
-                            }
-                            continue;
-                        }
-                        for (parent_id, _commit_time) in self.state.parent_ids.drain(..) {
-                            if self.state.seen.insert(parent_id, CommitState::Hidden).is_none() {
-                                queue.push_back(parent_id);
-                            }
-                        }
-                    }
-                    Ok(Either::CommitRefIter(commit_iter)) => {
-                        for token in commit_iter {
-                            match token {
-                                Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
-                                Ok(gix_object::commit::ref_iter::Token::Parent { id: parent_id }) => {
-                                    if self.state.seen.insert(parent_id, CommitState::Hidden).is_none() {
-                                        queue.push_back(parent_id);
-                                    }
-                                }
-                                Ok(_unused_token) => break,
-                                Err(err) => return Err(err.into()),
-                            }
-                        }
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-            }
-
-            // Now that all hidden commits are painted, we no longer need special handling
-            // during the main traversal. We can remove hidden commits from the main queues
-            // and simply skip them during iteration.
-            //
-            // Note: We don't need the candidates buffer anymore since hidden commits are
-            // pre-painted. But we keep it for compatibility with existing behavior and
-            // in case interesting commits were already queued before hide() was called.
             self.state.candidates = None;
-
-            // Remove any hidden commits from the interesting queues
-            self.state
-                .next
-                .retain(|(id, _)| !self.state.seen.get(id).is_some_and(CommitState::is_hidden));
+            self.state.hidden.queue = hidden_tips;
+            self.state.hidden.remaining_visible_tips = self
+                .state
+                .visible_tips
+                .iter()
+                .filter(|id| {
+                    self.state
+                        .seen
+                        .get(id.as_ref())
+                        .is_some_and(CommitState::is_interesting)
+                })
+                .count();
+            self.state.hidden.state = HiddenPrewalkState::Pending;
 
             Ok(self)
         }
@@ -386,6 +361,7 @@ mod init {
                     let seen = state.seen.insert(tip, commit_state);
                     // We know there can only be duplicate interesting ones.
                     if seen.is_none() && predicate(&tip) {
+                        state.visible_tips.insert(tip);
                         state.next.push_back((tip, commit_state));
                     }
                 }
@@ -422,6 +398,11 @@ mod init {
         type Item = Result<Info, Error>;
 
         fn next(&mut self) -> Option<Self::Item> {
+            match self.complete_hidden_prewalk() {
+                Ok(true) => return None,
+                Err(err) => return Some(Err(err)),
+                Ok(false) => {}
+            }
             if matches!(self.parents, Parents::First) {
                 self.next_by_topology()
             } else {
@@ -456,6 +437,86 @@ mod init {
         Find: gix_object::Find,
         Predicate: FnMut(&oid) -> bool,
     {
+        /// Paint hidden tips and their ancestors before visible commits are yielded.
+        ///
+        /// Returns `Ok(true)` if the hidden prewalk established that every visible starting tip is hidden,
+        /// which means the traversal is exhausted and iteration should stop immediately.
+        fn complete_hidden_prewalk(&mut self) -> Result<bool, Error> {
+            match self.state.hidden.state {
+                HiddenPrewalkState::Disabled | HiddenPrewalkState::Finished => return Ok(false),
+                HiddenPrewalkState::AllHidden => return Ok(true),
+                HiddenPrewalkState::Pending | HiddenPrewalkState::Running => {}
+            }
+
+            if self.state.hidden.remaining_visible_tips == 0 {
+                mark_all_hidden(&mut self.state);
+                return Ok(true);
+            }
+
+            if self.state.hidden.state == HiddenPrewalkState::Pending {
+                let mut queue = std::mem::take(&mut self.state.hidden.queue);
+                while let Some(id) = queue.pop_front() {
+                    if mark_commit_hidden(&mut self.state, id) {
+                        self.state.hidden.queue.push_back(id);
+                    }
+                    if self.state.hidden.remaining_visible_tips == 0 {
+                        mark_all_hidden(&mut self.state);
+                        return Ok(true);
+                    }
+                }
+                self.state.hidden.state = HiddenPrewalkState::Running;
+            }
+
+            while let Some(id) = self.state.hidden.queue.pop_front() {
+                match super::super::find(self.cache.as_ref(), &self.objects, &id, &mut self.state.buf) {
+                    Ok(Either::CachedCommit(commit)) => {
+                        if !collect_parents(&mut self.state.parent_ids, self.cache.as_ref(), commit.iter_parents()) {
+                            self.cache = None;
+                            self.state.hidden.queue.push_front(id);
+                            continue;
+                        }
+                        let parent_ids: SmallVec<[(ObjectId, SecondsSinceUnixEpoch); 2]> =
+                            self.state.parent_ids.drain(..).collect();
+                        for (parent_id, _commit_time) in parent_ids {
+                            if mark_commit_hidden(&mut self.state, parent_id) {
+                                self.state.hidden.queue.push_back(parent_id);
+                            }
+                            if self.state.hidden.remaining_visible_tips == 0 {
+                                mark_all_hidden(&mut self.state);
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(Either::CommitRefIter(commit_iter)) => {
+                        let mut parent_ids = SmallVec::<[ObjectId; 2]>::new();
+                        for token in commit_iter {
+                            match token {
+                                Ok(gix_object::commit::ref_iter::Token::Tree { .. }) => continue,
+                                Ok(gix_object::commit::ref_iter::Token::Parent { id: parent_id }) => {
+                                    parent_ids.push(parent_id);
+                                }
+                                Ok(_unused_token) => break,
+                                Err(err) => return Err(err.into()),
+                            }
+                        }
+                        for parent_id in parent_ids {
+                            if mark_commit_hidden(&mut self.state, parent_id) {
+                                self.state.hidden.queue.push_back(parent_id);
+                            }
+                            if self.state.hidden.remaining_visible_tips == 0 {
+                                mark_all_hidden(&mut self.state);
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+
+            self.state.hidden.state = HiddenPrewalkState::Finished;
+            Ok(false)
+        }
+
         fn next_by_commit_date(
             &mut self,
             order: CommitTimeOrder,
@@ -765,6 +826,33 @@ mod init {
                 true
             }
         }
+    }
+
+    fn mark_commit_hidden(state: &mut State, id: ObjectId) -> bool {
+        match state.seen.entry(id) {
+            Entry::Occupied(mut entry) => match *entry.get() {
+                CommitState::Hidden => false,
+                CommitState::Interesting => {
+                    entry.insert(CommitState::Hidden);
+                    if state.visible_tips.contains(&id) {
+                        state.hidden.remaining_visible_tips = state.hidden.remaining_visible_tips.saturating_sub(1);
+                    }
+                    true
+                }
+            },
+            Entry::Vacant(entry) => {
+                entry.insert(CommitState::Hidden);
+                true
+            }
+        }
+    }
+
+    fn mark_all_hidden(state: &mut State) {
+        state.next.clear();
+        state.queue.clear();
+        state.candidates = None;
+        state.hidden.queue.clear();
+        state.hidden.state = HiddenPrewalkState::AllHidden;
     }
 }
 
